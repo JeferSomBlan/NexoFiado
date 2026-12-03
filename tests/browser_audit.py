@@ -39,6 +39,7 @@ if not remote:
   if scenario=='practica':
    with sqlite3.connect(data/'nexofiado.db') as db:
     for table in ['AplicacionPago','Pago','ObligacionCobro','ItemEstadoCuenta','EstadoCuenta','Cuota','DetalleVenta','VentaCredito','Auditoria']:db.execute('DELETE FROM '+table)
+   db.close()
   env=os.environ.copy();env.update(PORT=str(port),NEXOFIADO_HOME=str(data),NEXOFIADO_SECURE_COOKIE='0')
   log=open(O/('servidor-'+scenario+'.log'),'w')
   procs.append(subprocess.Popen([sys.executable,'start.py'],cwd=REPO,env=env,stdout=log,stderr=log))
