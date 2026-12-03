@@ -6,6 +6,7 @@ base.mkdir(parents=True, exist_ok=True)
 if not (base/'nexofiado.db').exists():
     shutil.copy2(pathlib.Path(__file__).with_name('demo.db'), base/'nexofiado.db')
 os.environ['NEXOFIADO_HOME'] = str(base)
+os.environ['NEXOFIADO_AUTO_CLOSE'] = '0'
 import app
 app.init()
 class WebDemo(app.Handler):

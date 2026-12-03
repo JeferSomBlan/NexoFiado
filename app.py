@@ -2,7 +2,9 @@ import os, sys, sqlite3, json, secrets, hashlib, hmac, html, webbrowser, threadi
 from pathlib import Path
 from datetime import datetime, date, time, timezone, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlencode
+from contextvars import ContextVar
+from reporting import snapshot, client_exposure, query_day
 from http.cookies import SimpleCookie
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
@@ -16,6 +18,7 @@ HOST = '127.0.0.1'
 PORT = int(os.environ.get('NEXOFIADO_PORT', '8765'))
 PORT_EXPLICIT = 'NEXOFIADO_PORT' in os.environ
 MAX_IMAGE_BYTES = 512_000  # 500 KB max por imagen de producto
+FORM_VALUES = ContextVar('form_values', default=None)
 
 # Lima tiene UTC-05:00 sin horario de verano en el escenario académico.
 LIMA = timezone(timedelta(hours=-5))
@@ -194,11 +197,13 @@ def init():
 
 
 def condition(c, cl, when):
-    return one(
-        c,
+    row = c.execute(
         'SELECT * FROM CondicionCreditoCliente WHERE cliente=? AND desde<=? ORDER BY desde DESC,id DESC LIMIT 1',
         (cl, when)
-    )
+    ).fetchone()
+    if row is None:
+        raise ValueError('No hay condiciones de crédito vigentes para esa fecha. Revise la fecha de compra o la vigencia del cliente.')
+    return row
 
 
 def rate(s, p, d):
@@ -228,6 +233,8 @@ def calc_sale(c, t, f):
     one(c, 'SELECT id FROM Cliente WHERE id=? AND tienda=? AND activo=1', (cl, t))
     s = dict(condition(c, cl, when))
     items = []
+    if len(f.get('productos', [])) != len(f.get('cantidades', [])):
+        raise ValueError('Cada producto debe tener una cantidad.')
     for p, q in zip(f.get('productos', []), f.get('cantidades', [])):
         if not p:
             continue
@@ -236,6 +243,8 @@ def calc_sale(c, t, f):
         if q <= 0 or q != q.quantize(D('.001')) or row['moneda'] != s['moneda'] or row['modalidad'] not in (mode, 'AMBAS'):
             raise ValueError('Ítem incompatible, moneda, cantidad o modalidad inválida.')
         items.append((row, str(q), cents(D(row['contado']) / 100 * q)))
+    if any(subtotal <= 0 for _, _, subtotal in items):
+        raise ValueError('El importe de cada ítem debe ser al menos 0.01. Aumente su cantidad.')
     if not items or mode not in ('FIN_DE_MES', 'MESES'):
         raise ValueError('Seleccione al menos un ítem y una modalidad válida.')
     cap = sum(i[2] for i in items)
@@ -412,6 +421,35 @@ def pay(c, t, u, f):
 E = lambda x: html.escape(str(x if x is not None else ''), quote=True)
 
 
+def display_date(value):
+    text = str(value)
+    parsed = date.fromisoformat(text[:10])
+    return parsed.strftime('%d/%m/%Y') + (' ' + text[11:16] if 'T' in text else '')
+
+
+def long_date(day):
+    months = ('enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre')
+    return f'{day.day} de {months[day.month - 1]} de {day.year}'
+
+
+def money_totals(values):
+    return '<br>'.join(E(cur) + ' ' + sol(amount) for cur, amount in sorted(values.items())) or 'PEN 0.00'
+
+
+def restored_value(name, default):
+    values = FORM_VALUES.get()
+    if not values:
+        return default
+    repeated = {'producto': 'productos', 'cantidad': 'cantidades'}
+    if name in repeated:
+        counts = values.setdefault('_restore_counts', {})
+        idx = counts.get(name, 0)
+        counts[name] = idx + 1
+        items = values.get(repeated[name], [])
+        return items[idx] if idx < len(items) else default
+    return values.get(name, default)
+
+
 def fmt(c, v):
     return E(c) + ' ' + sol(v)
 
@@ -421,15 +459,22 @@ def badge(text, kind='info'):
 
 
 def field(n, label, value='', typ='text', help='', required=True, extra=''):
+    restored = FORM_VALUES.get()
+    if restored and typ not in ('password', 'file', 'hidden'):
+        value = restored_value(n, value)
+    autocomplete = '' if 'autocomplete=' in extra else ' autocomplete="username"' if typ == 'email' else ' autocomplete="new-password"' if typ == 'password' else ''
     h = help or 'Complete este campo según las reglas de operación.'
     return (
         f'<label>{E(label)}'
-        f'<input name="{n}" type="{typ}" value="{E(value)}" {"required" if required else ""} {extra}>'
+        f'<input name="{n}" type="{typ}" value="{E(value)}" {"required" if required else ""} {extra}{autocomplete}>'
         f'<small>{E(h)}</small></label>'
     )
 
 
 def select(n, label, opts, value='', help='Seleccione una opción de la lista.'):
+    restored = FORM_VALUES.get()
+    if restored:
+        value = restored_value(n, value)
     return (
         f'<label>{E(label)}<select name="{n}">'
         + ''.join(
@@ -442,8 +487,8 @@ def select(n, label, opts, value='', help='Seleccione una opción de la lista.')
 
 def table(headers, rows):
     return (
-        '<div class="table"><table><thead><tr>'
-        + ''.join('<th>' + E(h) + '</th>' for h in headers)
+        '<div class="table" tabindex="0" role="region" aria-label="Tabla de ' + E(' · '.join(headers[:2])) + '"><table><thead><tr>'
+        + ''.join('<th scope="col">' + E(h) + '</th>' for h in headers)
         + '</tr></thead><tbody>'
         + (''.join('<tr>' + ''.join('<td>' + str(v) + '</td>' for v in r) + '</tr>' for r in rows)
            or f'<tr><td colspan="{len(headers)}" class="empty">No hay registros para mostrar.</td></tr>')
@@ -455,7 +500,7 @@ def form(action, body, button='Guardar', hidden='', enctype='', cls=''):
     enc = f' enctype="{E(enctype)}"' if enctype else ''
     c_attr = f' class="{E(cls)}"' if cls else ''
     return (
-        f'<form method="post" action="/{action}"{enc}{c_attr}>'
+        f'<form method="post" action="/{action}"{enc}{c_attr} data-operation="{E(action)}">'
         f'<input type="hidden" name="csrf" value="__CSRF__">{hidden}'
         f'<div class="fields">{body}</div>'
         f'<button type="submit">{E(button)}</button></form>'
@@ -616,7 +661,11 @@ def friendly_db_error(e):
         return 'Esta obligación ya fue pagada anteriormente (prevención de pago duplicado).'
     if 'EstadoCuenta.cliente' in msg:
         return 'El estado de cuenta para ese cliente y ciclo ya fue generado.'
-    return msg
+    if 'FOREIGN KEY' in msg:
+        return 'El registro relacionado ya no está disponible. Actualice la página y revise su selección.'
+    if 'CHECK constraint' in msg or 'NOT NULL' in msg:
+        return 'Revise los campos obligatorios y los valores permitidos antes de guardar.'
+    return 'No se pudo completar la operación con los datos proporcionados. Revise el formulario e inténtelo de nuevo.'
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -642,14 +691,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header(
             'Content-Security-Policy',
-            "default-src 'self'; script-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'"
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; object-src 'none'"
         )
         if cookie:
             self.send_header('Set-Cookie', cookie)
         self.end_headers()
         self.wfile.write(data)
 
-    def page(self, title, body, s=None, msg='', err=False, cookie=None, active=''):
+    def page(self, title, body, s=None, msg='', err=False, cookie=None, active='', status=200):
         role = s['role'] if s else ''
         nav = (
             [('tiendas', 'Tiendas y cuentas'), ('auditoria', 'Auditoría')]
@@ -674,34 +723,46 @@ class Handler(BaseHTTPRequestHandler):
         if s:
             menu += f'<a href="/ayuda" class="{"active" if active == "ayuda" else ""}">Ayuda</a>'
             menu += form('logout', '', 'Cerrar sesión', cls='logout-form')
-        banner = f'<p class="{"error" if err else "notice"}">{E(msg)}</p>' if msg else ''
+        banner = f'<p class="{"error" if err else "notice"}" role="{"alert" if err else "status"}">{E(msg)}</p>' if msg else ''
         meta = (
             f'{badge(role.replace("_", " "), "info")} <span>{E(s.get("nombre", ""))}</span>'
             if s
             else '<span>Crédito comercial multitienda · UPC 2026-20</span>'
         )
         result = (
-            f'<!doctype html><html lang="es"><meta charset="utf-8">'
+            f'<!doctype html><html lang="es"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<title>{E(title)} | NexoFiado</title><style>{CSS}</style>'
-            f'<header><span class="brand"><span>Nexo<b>Fiado</b></span><span class="brand-pill">v2.0.2 Académica</span></span>'
+            f'<title>{E(title)} | NexoFiado</title><style>{CSS}</style><link rel="stylesheet" href="/assets/ui.css"><script src="/assets/ui.js" defer></script></head><body>'
+            f'<a class="skip-link" href="#contenido">Ir al contenido</a>'
+            f'<header><span class="brand"><span>Nexo<b>Fiado</b></span><span class="brand-pill">Académica · 2.1</span></span>'
             f'<div class="user-meta">{meta}</div></header>'
-            f'<nav>{menu}</nav>'
-            f'<main><h1>{E(title)}</h1>{banner}{body}'
+            f'<nav aria-label="Navegación principal">{menu}</nav>'
+            f'<main id="contenido"><h1>{E(title)}</h1>{banner}{body}'
             f'<footer><span>NexoFiado · Curso 1ASI0642 (SI642) Finanzas e Ingeniería Económica · UPC Grupo 6</span>'
-            f'<span>Prototipo académico local · Datos de demostración</span></footer></main></html>'
+            f'<span>Demostración académica · Datos ficticios</span></footer></main></body></html>'
         )
-        self.send(result.replace('__CSRF__', s['csrf'] if s else ''), cookie=cookie)
+        self.send(result.replace('__CSRF__', s['csrf'] if s else ''), status=status, cookie=cookie)
 
-    def login(self, msg='', err=False):
+    def redirect(self, target, cookie=None):
+        self.send_response(303)
+        self.send_header('Location', target)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', '0')
+        if cookie:
+            if os.environ.get('NEXOFIADO_SECURE_COOKIE', '0') == '1':
+                cookie += '; Secure'
+            self.send_header('Set-Cookie', cookie)
+        self.end_headers()
+
+    def login(self, msg='', err=False, email=''):
         self.page(
             'Acceso al sistema',
             '<div class="login"><section><div class="panel-head"><h2>Inicia sesión en NexoFiado</h2>'
             '<p class="panel-sub">Gestión de cuenta corriente y crédito comercial para pequeños establecimientos.</p></div>'
             + form(
                 'login',
-                field('email', 'Correo electrónico', typ='email', help='Ingrese su correo de administrador general, tienda o cliente.')
-                + field('password', 'Contraseña', typ='password', help='Contraseña de al menos 8 caracteres.'),
+                field('email', 'Correo electrónico', email, typ='email', help='Ingrese su correo de administrador general, tienda o cliente.')
+                + field('password', 'Contraseña', typ='password', help='Contraseña de al menos 8 caracteres.', extra='autocomplete="current-password"'),
                 'Ingresar al sistema'
             )
             + '<details><summary>Credenciales ficticias de demostración</summary>'
@@ -722,22 +783,44 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path.strip('/') or 'inicio'
+        if path in ('assets/ui.js', 'assets/ui.css'):
+            name = path.split('/')[-1]
+            data = resource(name).encode('utf8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/javascript; charset=utf-8' if name.endswith('.js') else 'text/css; charset=utf-8')
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path == 'favicon.ico':
+            self.send_response(204); self.end_headers(); return
         key, s = self.session()
         if not s:
             return self.login()
+        query = parse_qs(urlsplit(self.path).query)
+        if path in ('inicio', 'cuenta', 'deudas') and query.get('fecha'):
+            try:
+                normalized = query_day(query['fecha'][0], now().date()).isoformat()
+                if query['fecha'][0] != normalized:
+                    query['fecha'] = [normalized]
+                    return self.redirect('/' + path + '?' + urlencode(query, doseq=True))
+            except ValueError:
+                pass  # show() renders a recoverable validation message.
         try:
             with conn() as c:
                 self.get_user(c, s)
-                self.show(c, s, path, parse_qs(urlsplit(self.path).query))
-        except Exception as e:
-            self.page('Operación no disponible', '<p>Regrese a la sección correspondiente desde el menú superior.</p>', s, str(e), True)
+                self.show(c, s, path, query, s.pop('flash', ''))
+        except (ValueError, KeyError, ArithmeticError, sqlite3.Error) as e:
+            self.page('Operación no disponible', '<p>Revise la información o regrese a la sección correspondiente desde el menú.</p>', s, friendly_db_error(e), True, status=400)
 
     def do_POST(self):
         path = urlsplit(self.path).path.strip('/')
         key, s = self.session()
         try:
             size = int(self.headers.get('Content-Length', 0))
-            if size > 2_500_000:
+            if not 0 <= size <= 2_500_000:
                 raise ValueError('La solicitud supera el límite máximo permitido (2.5 MB).')
             raw_bytes = self.rfile.read(size)
             f, files = parse_request_body(self.headers.get('Content-Type', ''), raw_bytes)
@@ -755,6 +838,11 @@ class Handler(BaseHTTPRequestHandler):
                     if u['rol_global'] != 'ADMIN_GENERAL' and not r:
                         raise ValueError('Cuenta sin tienda asignada')
                     token = secrets.token_urlsafe(32)
+                    if key:
+                        SESS.pop(key, None)
+                    for old_key, old_session in list(SESS.items()):
+                        if old_session['expires'] <= datetime.now().timestamp():
+                            SESS.pop(old_key, None)
                     s = dict(
                         u=u['id'],
                         role='ADMIN_GENERAL' if u['rol_global'] == 'ADMIN_GENERAL' else r['rol'],
@@ -765,14 +853,13 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     SESS[token] = s
                     audit(c, u['id'], s['tienda'], 'LOGIN', 'Usuario', u['email'])
-                with conn() as c:
-                    return self.show(c, s, 'inicio', {}, cookie='nf=' + token + '; Path=/; HttpOnly; SameSite=Strict')
+                return self.redirect('/tiendas' if s['role'] == 'ADMIN_GENERAL' else '/cuenta' if s['role'] == 'CONSULTA' else '/inicio', cookie='nf=' + token + '; Path=/; HttpOnly; SameSite=Strict')
 
             if not s or not hmac.compare_digest(f.get('csrf', ''), s['csrf']):
                 raise ValueError('Sesión expirada o solicitud CSRF inválida.')
             if path == 'logout':
                 SESS.pop(key, None)
-                return self.login('Sesión cerrada correctamente.')
+                return self.redirect('/', cookie='nf=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict')
 
             t = s['tienda']
             u = s['u']
@@ -786,6 +873,7 @@ class Handler(BaseHTTPRequestHandler):
                     one(c, 'SELECT 1 FROM UsuarioTienda WHERE usuario=? AND tienda=? AND rol=?', (u, int(f['tienda']), role))
                     s['tienda'] = int(f['tienda'])
                     s['nombre'] = one(c, 'SELECT nombre FROM Tienda WHERE id=?', (s['tienda'],))[0]
+                    s.pop('draft', None)
                     target = 'inicio'
                 elif role == 'ADMIN_GENERAL' and path in ('tienda', 'tienda_estado', 'usuario_estado', 'usuario_tienda'):
                     if path == 'tienda_estado':
@@ -914,16 +1002,34 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('Operación no autorizada.')
                 else:
                     raise ValueError('Operación no autorizada.')
-            with conn() as c:
-                return self.show(c, s, target, {}, msg)
+            s['flash'] = msg
+            reference = f.get('fecha', '').split('T')[0] if path in ('cierre', 'pago') else ''
+            return self.redirect('/' + target + ('?' + urlencode({'fecha': reference}) if reference else ''))
         except sqlite3.Error as e:
             if path == 'login':
-                return self.login('Credenciales inválidas o cuenta no habilitada.', True)
-            self.page('No se registró la operación', '<p>Revise los datos ingresados y vuelva a intentarlo.</p>', s, friendly_db_error(e), True)
+                return self.login('Credenciales inválidas o cuenta no habilitada.', True, locals().get('f', {}).get('email', ''))
+            self.form_error(path, s, locals().get('f', {}), friendly_db_error(e))
         except (ValueError, KeyError, ArithmeticError) as e:
             if path == 'login':
-                return self.login('Credenciales inválidas o cuenta no habilitada.', True)
-            self.page('No se registró la operación', '<p>Corrija los datos y vuelva a intentarlo desde el menú.</p>', s, str(e), True)
+                return self.login('Credenciales inválidas o cuenta no habilitada.', True, locals().get('f', {}).get('email', ''))
+            message = 'Complete los campos obligatorios del formulario.' if isinstance(e, KeyError) else 'Ingrese importes y tasas numéricos válidos; revise los campos del formulario.' if isinstance(e, ArithmeticError) else str(e)
+            self.form_error(path, s, locals().get('f', {}), message)
+
+    def form_error(self, path, s, values, message):
+        target = {'tienda': 'tiendas', 'producto': 'catalogo', 'cliente': 'clientes', 'venta': 'venta', 'cierre': 'deudas', 'pago': 'deudas'}.get(path)
+        if target and s:
+            token = FORM_VALUES.set(dict(values))
+            try:
+                q = {'edit': [values['id']]} if values.get('id') and path in ('tienda', 'producto', 'cliente') else {}
+                if path == 'pago':
+                    q = {'cobrar': [values.get('id', '')], 'fecha': [values.get('fecha', '')]}
+                with conn() as c:
+                    return self.show(c, s, target, q, message + ' Sus datos se conservaron. Si ingresó una contraseña, vuelva a escribirla.', err=True)
+            except (ValueError, KeyError, ArithmeticError, sqlite3.Error):
+                pass
+            finally:
+                FORM_VALUES.reset(token)
+        self.page('No se registró la operación', '<p>Regrese desde el menú para continuar. Ningún cambio fue guardado.</p>', s, message, True, status=400)
 
     def preview(self, s, r):
         cur = r['s']['moneda']
@@ -970,7 +1076,7 @@ class Handler(BaseHTTPRequestHandler):
             active='venta'
         )
 
-    def show(self, c, s, path, q, msg='', cookie=None):
+    def show(self, c, s, path, q, msg='', cookie=None, err=False):
         role = s['role']
         t = s['tienda']
         u = s['u']
@@ -978,6 +1084,15 @@ class Handler(BaseHTTPRequestHandler):
         title = ''
         b = ''
         active = path
+        allowed = {
+            'ADMIN_GENERAL': {'inicio', 'tiendas', 'auditoria', 'ayuda'},
+            'ADMIN_NEGOCIO': {'inicio', 'catalogo', 'clientes', 'venta', 'deudas', 'auditoria', 'ayuda'},
+            'CONSULTA': {'inicio', 'cuenta', 'ayuda'},
+        }
+        if path not in set().union(*allowed.values()):
+            return self.page('Página no encontrada', '<p>Use el menú para abrir una sección disponible.</p>', s, status=404)
+        if path not in allowed.get(role, set()):
+            return self.page('Acceso no autorizado', '<p>Su perfil no tiene permiso para abrir esta sección. Puede continuar desde el menú.</p>', s, status=403)
 
         if path == 'ayuda':
             title = 'Ayuda y convenciones financieras'
@@ -1142,7 +1257,8 @@ class Handler(BaseHTTPRequestHandler):
             r = dict(one(c, 'SELECT * FROM Cliente WHERE id=? AND tienda=?', (int(edit), t))) if edit else {}
             v = dict(condition(c, int(edit), now().isoformat())) if edit else {}
             f_html = (
-                field('nombre', 'Nombre completo', r.get('nombre', ''), help='Nombres y apellidos del cliente vecino/residente.')
+                '<fieldset class="form-section"><legend>1. Datos y acceso del cliente</legend>'
+                + field('nombre', 'Nombre completo', r.get('nombre', ''), help='Nombres y apellidos del cliente vecino/residente.')
                 + field('documento', 'Documento de identidad', r.get('documento', ''), help='DNI, CE o código único dentro de la tienda.')
                 + field('direccion', 'Dirección', r.get('direccion', ''), required=False, help='Dirección dentro de la zona de influencia.')
                 + field('telefono', 'Teléfono', r.get('telefono', ''), required=False, help='Número de contacto referencial.')
@@ -1153,19 +1269,23 @@ class Handler(BaseHTTPRequestHandler):
                     + field('password', 'Contraseña inicial', typ='password', extra='minlength="8"', help='Mínimo 8 caracteres.')
                 )
             f_html += (
-                select('moneda', 'Moneda del crédito', [('PEN', 'PEN · Soles'), ('USD', 'USD · Dólares')], v.get('moneda'), 'No puede cambiarse mientras exista deuda activa.')
+                '</fieldset><fieldset class="form-section"><legend>2. Crédito y ciclo de facturación</legend>'
+                + select('moneda', 'Moneda del crédito', [('PEN', 'PEN · Soles'), ('USD', 'USD · Dólares')], v.get('moneda'), 'No puede cambiarse mientras exista deuda activa.')
                 + field('limite', 'Límite máximo de crédito', D(v.get('limite', 100000)) / 100, 'number', 'Tope de capital pendiente (incluye capital de gracia).', True, 'min="0" step="0.01"')
                 + field('max_meses', 'Máximo de meses (cuotas)', v.get('max_meses', 12), 'number', 'Plazo máximo permitido en método francés (1 a 120).', True, 'min="1" max="120"')
                 + field('corte', 'Día de corte mensual', v.get('corte', 20), 'number', 'Día del mes (1 a 31) en que cierra el ciclo.', True, 'min="1" max="31"')
                 + field('hora', 'Hora de corte', v.get('hora', '18:00'), 'time', 'Compras exactas a esta hora o posteriores pasan al ciclo siguiente.')
                 + field('pago', 'Día de pago mensual', v.get('pago', 26), 'number', 'Día comprometido para pagar cada ciclo o cuota (1 a 31).', True, 'min="1" max="31"')
+                + '</fieldset>'
             )
             for p_key, lbl in [('comp', 'compensatoria'), ('mora', 'moratoria')]:
                 f_html += (
-                    field(p_key, f'Tasa {lbl} (%)', v.get(p_key, '2.5' if p_key == 'comp' else '3.5'), 'number', f'Porcentaje pactado (admite ≥7 decimales; 0 permitido).', True, 'min="0" step="any"')
+                    f'<fieldset class="form-section"><legend>{"3. Interés compensatorio" if p_key == "comp" else "4. Interés moratorio"}</legend>'
+                    + field(p_key, f'Tasa {lbl} (%)', v.get(p_key, '2.5' if p_key == 'comp' else '3.5'), 'number', f'Porcentaje pactado (admite ≥7 decimales; 0 permitido).', True, 'min="0" step="any"')
                     + select(p_key + '_tipo', f'Tipo tasa {lbl}', [('EFECTIVA', 'Efectiva'), ('NOMINAL', 'Nominal')], v.get(p_key + '_tipo'), 'Nominal requiere indicar días de capitalización.')
                     + field(p_key + '_periodo', f'Período {lbl} (días)', v.get(p_key + '_periodo', 30), 'number', 'Ej. 30 para mensual, 360 para anual.', True, 'min="1"')
                     + field(p_key + '_cap', f'Capitalización {lbl} (días)', v.get(p_key + '_cap', 0), 'number', '0 si es efectiva; ej. 30 si es TNA capitalizable mensualmente.', True, 'min="0"')
+                    + '</fieldset>'
                 )
             b = (
                 panel(
@@ -1201,51 +1321,61 @@ class Handler(BaseHTTPRequestHandler):
             )
             for k in range(4):
                 f_html += (
-                    select('producto', f'Ítem {k + 1}', [('', '— Sin ítem —')] + [(x['id'], x['descripcion'] + ' · ' + fmt(x['moneda'], x['contado'])) for x in ps], help='Seleccione un producto o servicio activo.')
+                    '<div class="item-row">'
+                    + select('producto', f'Ítem {k + 1}', [('', '— Sin ítem —')] + [(x['id'], x['descripcion'] + ' · ' + fmt(x['moneda'], x['contado'])) for x in ps], help='Seleccione un producto o servicio activo.')
                     + field('cantidad', f'Cantidad {k + 1}', 1, 'number', 'Admite hasta 3 decimales (ej. 1 o 0.500).', True, 'step="0.001" min="0.001"')
+                    + '</div>'
                 )
             b = panel(
                 'Datos de la operación',
                 form('venta', f_html, 'Calcular y revisar vista previa'),
                 'Primero se mostrará una vista previa detallada con la tasa equivalente, días comerciales y cronograma antes de confirmar.'
             )
+            if not cls or not ps:
+                b = panel('Prepare la tienda para registrar compras', '<p>Necesita al menos un cliente activo y un producto o servicio activo.</p><div class="hero-actions"><a class="button-link secondary" href="/clientes">Registrar cliente</a><a class="button-link secondary" href="/catalogo">Registrar producto o servicio</a></div>')
         else:
             client = role == 'CONSULTA'
             active = 'cuenta' if client else ('deudas' if path == 'deudas' else 'inicio')
             title = 'Mi cuenta corriente' if client else ('Deudas, cierres y pagos' if path == 'deudas' else 'Panel de control de tienda')
             clause = ' AND cliente IN (SELECT id FROM Cliente WHERE usuario=? AND tienda=?)' if client else ''
             args = (t, u, t) if client else (t,)
-            obs = c.execute('SELECT * FROM ObligacionCobro WHERE tienda=?' + clause + ' ORDER BY vencimiento,id', args).fetchall()
-            sales = c.execute('SELECT * FROM VentaCredito WHERE tienda=?' + clause + ' ORDER BY fecha,id', args).fetchall()
-            day = date.fromisoformat(q.get('fecha', [now().date().isoformat()])[0])
+            try:
+                day = query_day(q.get('fecha', [''])[0], now().date())
+            except ValueError as exc:
+                day = now().date()
+                msg, err = str(exc) + ' Se muestran los resultados de hoy; vuelva a consultar.', True
+            view = snapshot(c, t, u, client, day)
+            obs, sales = view['obligations'], view['sales']
 
             # Métricas reales para el panel
             paid_cnt = sum(1 for o in obs if o['pagado'])
             overdue_cnt = sum(1 for o in obs if not o['pagado'] and day > date.fromisoformat(o['vencimiento']))
             pending_cnt = sum(1 for o in obs if not o['pagado'] and day <= date.fromisoformat(o['vencimiento']))
-            total_paid = c.execute(
-                'SELECT COALESCE(SUM(p.total),0) FROM Pago p JOIN ObligacionCobro o ON o.id=p.obligacion WHERE o.tienda=?'
-                + (' AND o.cliente IN (SELECT id FROM Cliente WHERE usuario=? AND tienda=?)' if client else ''),
-                args
-            ).fetchone()[0]
+            totals_paid = view['paid']
             open_cap = sum(o['capital'] for o in obs if not o['pagado'])
 
             rows = []
+            mobile_rows = []
             for o in obs:
                 d, m = liquidation(o, day) if not o['pagado'] else (0, 0)
                 name = one(c, 'SELECT nombre FROM Cliente WHERE id=?', (o['cliente'],))[0]
                 total = o['capital'] + o['interes'] + m
                 actions = '—'
                 if o['pagado']:
-                    p_rec = one(c, 'SELECT * FROM Pago WHERE obligacion=?', (o['id'],))
+                    p_rec = o['_payment']
+                    d = liquidation(o, date.fromisoformat(p_rec['fecha']))[0]
                     m = one(c, "SELECT importe FROM AplicacionPago WHERE pago=? AND concepto='MORA'", (p_rec['id'],))[0]
                     total = p_rec['total']
-                    actions = f'Pago #{p_rec["id"]} · {p_rec["fecha"]}'
+                    actions = f'Pago #{p_rec["id"]} · {display_date(p_rec["fecha"])}'
                     st_badge = badge('Pagado', 'ok')
                 else:
-                    if not client:
+                    if not client and not o['_settled_now'] and day >= date.fromisoformat(o['vencimiento']):
                         actions = f'<a href="/deudas?cobrar={o["id"]}&fecha={day.isoformat()}">Registrar pago</a>'
-                    st_badge = badge(f'Vencido ({d}d)', 'err') if day > date.fromisoformat(o['vencimiento']) else badge('Pendiente', 'warn')
+                    if o['_settled_now']:
+                        actions = 'Pago registrado el ' + display_date(o['_payment']['fecha']) + ' (posterior a esta consulta)'
+                    elif not client and day < date.fromisoformat(o['vencimiento']):
+                        actions = 'Pago habilitado desde el vencimiento'
+                    st_badge = badge(f'Vencido ({d}d)', 'err') if d > 0 else badge('Pendiente', 'warn')
                 if o['estado']:
                     items = c.execute(
                         'SELECT v.fecha,v.capital,v.interes FROM ItemEstadoCuenta i JOIN VentaCredito v ON v.id=i.venta WHERE i.estado=? ORDER BY v.fecha,v.id',
@@ -1258,10 +1388,22 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     detail = 'Cuota #' + str(one(c, 'SELECT n FROM Cuota WHERE id=?', (o['cuota'],))[0])
                 rows.append([
-                    E(name), detail, E(o['vencimiento']),
-                    fmt(o['moneda'], o['capital']), sol(o['interes']), sol(m),
+                    E(name), detail, display_date(o['vencimiento']),
+                    fmt(o['moneda'], o['capital']), sol(o['interes']), str(d), sol(m),
                     f'<strong>{fmt(o["moneda"], total)}</strong>', st_badge, actions
                 ])
+                origin = 'Cuota #' + str(one(c, 'SELECT n FROM Cuota WHERE id=?', (o['cuota'],))[0]) if o['cuota'] else 'Estado de cuenta'
+                mobile_rows.append(
+                    '<article class="obligation-card">'
+                    f'<div class="obligation-heading"><div><h3>{E(origin)}</h3><small>{E(name)}</small></div>{st_badge}</div>'
+                    f'<p class="muted">Vence el {display_date(o["vencimiento"])}</p>'
+                    f'<dl><div><dt>Capital</dt><dd>{fmt(o["moneda"], o["capital"])}</dd></div>'
+                    f'<div><dt>Interés compensatorio</dt><dd>{sol(o["interes"])}</dd></div>'
+                    f'<div><dt>Días comerciales de mora</dt><dd>{d}</dd></div>'
+                    f'<div><dt>Mora</dt><dd>{fmt(o["moneda"], m)}</dd></div></dl>'
+                    f'<div class="obligation-total"><span>Total a la fecha</span><strong>{fmt(o["moneda"], total)}</strong></div>'
+                    + (f'<div class="obligation-action">{actions}</div>' if actions != '—' else '') + '</article>'
+                )
 
             hero_btns = (
                 '<div class="hero-actions"><a class="hero-btn" href="/venta">+ Nueva compra</a>'
@@ -1274,24 +1416,38 @@ class Handler(BaseHTTPRequestHandler):
                 f'<p>{"Consulta de cuenta corriente, cronogramas, obligaciones y pagos." if client else "Control integral de cuenta corriente, intereses compensatorios, mora y cronogramas."}</p></div>'
                 f'{hero_btns}</div>'
             )
+            route = 'cuenta' if client else 'deudas'
+            b += (
+                '<section class="date-workspace" aria-labelledby="query-title">'
+                '<div class="panel-head"><span class="eyebrow">Consulta a una fecha</span><h2 id="query-title">¿Cómo estaba la cuenta?</h2>'
+                '<p class="panel-sub">Elija una fecha y pulse Consultar mora. Se consideran las compras y pagos efectivos hasta ese día, sin modificar los registros.</p></div>'
+                f'<form method="get" action="/{route}" class="date-query" data-date-query>'
+                f'<label for="query-date">Fecha de consulta / liquidación<span class="date-control"><input id="query-date" name="fecha" type="text" value="{display_date(day.isoformat())}" placeholder="dd/mm/aaaa" inputmode="numeric" pattern="[0-9]{{2}}/[0-9]{{2}}/[0-9]{{4}}" required aria-describedby="date-format date-hint"><span class="calendar-picker"><span aria-hidden="true">▦</span><input id="query-calendar" type="date" value="{day}" aria-label="Elegir fecha en calendario"></span></span><small id="date-format">Día/mes/año. Puede escribir la fecha o usar el calendario.</small></label>'
+                '<button type="submit">Consultar mora</button>'
+                f'<a class="button-link secondary" href="/{route}">Hoy</a></form>'
+                f'<p id="date-hint" class="query-status" role="status">Resultados aplicados al <strong>{display_date(day.isoformat())} · {long_date(day)}</strong><br>Base comercial 30E/360 · Consulta de solo lectura</p>'
+                f'<div class="quick-dates"><span>Fechas del caso:</span><a href="/{route}?fecha=2026-09-26">26 sep · vencimiento A</a><a href="/{route}?fecha=2026-10-01">1 oct · pago A</a><a href="/{route}?fecha=2026-11-03">3 nov · mora B</a></div>'
+                '</section>'
+            )
 
             if not client:
                 active_clients = c.execute('SELECT COUNT(*) FROM Cliente WHERE tienda=? AND activo=1', (t,)).fetchone()[0]
                 b += (
                     '<div class="cards">'
                     f'<div class="metric navy"><span>Clientes activos</span><strong>{active_clients}</strong></div>'
-                    f'<div class="metric"><span>Capital en obligaciones abiertas</span><strong>S/ {sol(open_cap)}</strong></div>'
+                    f'<div class="metric"><span>Capital utilizado a la fecha</span><strong>{money_totals(view["used"])}</strong></div>'
                     f'<div class="metric {"danger" if overdue_cnt else "warn"}"><span>Obligaciones vencidas / pendientes</span><strong>{overdue_cnt} / {pending_cnt}</strong></div>'
-                    f'<div class="metric"><span>Total cobrado histórico</span><strong>S/ {sol(total_paid)}</strong></div>'
+                    f'<div class="metric"><span>Cobrado hasta la fecha</span><strong>{money_totals(totals_paid)}</strong></div>'
                     '</div>'
                 )
                 if path == 'inicio':
                     # Gráficos reales desde la base de datos
                     client_exp = []
                     for cl_row in c.execute('SELECT id, nombre FROM Cliente WHERE tienda=? ORDER BY nombre', (t,)).fetchall():
-                        z = condition(c, cl_row['id'], now().isoformat())
-                        used_v = float(D(exposure(c, cl_row['id'], z['moneda'])) / 100)
-                        client_exp.append((cl_row['nombre'], round(used_v, 2), '#087e76'))
+                        for cur in ('PEN', 'USD'):
+                            used_v = float(D(client_exposure(c, cl_row['id'], cur, day)) / 100)
+                            if used_v:
+                                client_exp.append((cl_row['nombre'] + ' · ' + cur, round(used_v, 2), '#087e76'))
                     b += panel(
                         'Indicadores visuales de cartera (datos reales)',
                         '<div class="charts">'
@@ -1300,15 +1456,18 @@ class Handler(BaseHTTPRequestHandler):
                             ('Pendientes (al día)', pending_cnt, '#087e76'),
                             ('Vencidas (con mora)', overdue_cnt, '#c93b32'),
                         ])
-                        + svg_bars_chart('Capital pendiente por cliente (S/)', client_exp)
+                        + svg_bars_chart('Capital utilizado por cliente y moneda', client_exp)
                         + '</div>'
                     )
             else:
                 cs = c.execute('SELECT id,nombre FROM Cliente WHERE usuario=? AND tienda=?', (u, t)).fetchall()
                 cards_c = []
                 for x in cs:
-                    z = condition(c, x['id'], now().isoformat())
-                    used = exposure(c, x['id'], z['moneda'])
+                    z = c.execute('SELECT * FROM CondicionCreditoCliente WHERE cliente=? AND desde<=? ORDER BY desde DESC,id DESC LIMIT 1', (x['id'], day.isoformat() + 'T23:59:59.999999')).fetchone()
+                    if z is None:
+                        cards_c.append(f'<div class="metric"><span>{E(x["nombre"])}</span><strong>Sin crédito vigente</strong><small>No había condiciones registradas para esta fecha.</small></div>')
+                        continue
+                    used = client_exposure(c, x['id'], z['moneda'], day)
                     avail = max(0, z['limite'] - used)
                     cards_c.append(
                         f'<div class="metric navy"><span>Cliente</span><strong>{E(x["nombre"])}</strong></div>'
@@ -1323,19 +1482,18 @@ class Handler(BaseHTTPRequestHandler):
                     'Cierre de ciclo (pago único)',
                     form(
                         'cierre',
-                        field('fecha', 'Fecha y hora de referencia para cierre', now().isoformat(timespec='minutes'), 'datetime-local', 'Agrupa compras de pago único cuyo corte ya ocurrió; nunca duplica cierres.'),
+                        field('fecha', 'Fecha y hora de referencia para cierre', day.isoformat() + 'T18:00' if q.get('fecha') else now().isoformat(timespec='minutes'), 'datetime-local', 'Agrupa compras de pago único cuyo corte ya ocurrió; nunca duplica cierres.'),
                         'Generar cierres vencidos'
                     )
-                    + '<small>Cierre automático activo cada 30 segundos mientras el servidor corre. Puede simular fechas para pruebas académicas.</small>'
+                    + ('<small>Cierre automático activo cada 30 segundos. Use la fecha de referencia para cierres históricos.</small>' if os.environ.get('NEXOFIADO_AUTO_CLOSE', '1') == '1' else '<small>Cierre automático deshabilitado para la demostración. Genere los cierres manualmente con la fecha de referencia.</small>')
                 )
 
             b += panel(
                 'Obligaciones y liquidación de mora',
-                f'<form method="get" action="/{"cuenta" if client else "deudas"}" class="store-bar">'
-                f'<div class="fields"><label>Fecha de consulta / liquidación<input name="fecha" type="date" value="{day}">'
-                f'<small>Permite consultar la mora exacta a cualquier fecha sin cambiar el reloj del sistema.</small></label></div>'
-                f'<button type="submit">Consultar mora</button></form>'
-                + table(['Cliente', 'Origen', 'Vencimiento', 'Capital', 'Interés comp.', 'Mora', 'Total a pagar', 'Estado', 'Acción'], rows)
+                ('<p class="empty-state">No hay obligaciones generadas a la fecha consultada. Las compras posteriores no se incluyen. Si hay compras de pago único, revise si su ciclo ya fue cerrado.</p>' if not rows else '')
+                + (f'<p class="result-note">{len(rows)} obligación(es) al {display_date(day.isoformat())}. ' + ('Sin mora: ninguna obligación pendiente acumula días comerciales de atraso en esta fecha.' if not any(not o['pagado'] and liquidation(o, day)[0] > 0 for o in obs) else 'La mora se calcula sobre capital e interés compensatorio vencidos, hasta la fecha aplicada.') + '</p>')
+                + '<div class="obligation-table">' + table(['Cliente', 'Origen', 'Vencimiento', 'Capital', 'Interés comp.', 'Días de mora', 'Mora', 'Total a la fecha', 'Estado', 'Acción'], rows) + '</div>'
+                + '<div class="mobile-obligations">' + ''.join(mobile_rows) + '</div>'
             )
 
             if q.get('cobrar') and not client:
@@ -1345,14 +1503,18 @@ class Handler(BaseHTTPRequestHandler):
                 mora_eq = rate(snap, 'mora', d)
                 b += panel(
                     'Registrar pago íntegro',
-                    '<div class="formula-box">'
+                    '<form method="get" action="/deudas" class="date-query">'
+                    + hidden('cobrar', o['id'])
+                    + field('fecha', 'Cambiar fecha de liquidación del pago', day, 'date', 'Actualice la liquidación para calcular el importe correcto antes de pagar.')
+                    + '<button type="submit">Actualizar liquidación</button></form>'
+                    + '<div class="formula-box">'
                     f'<strong>Liquidación a la fecha {E(day.isoformat())}:</strong><br>'
                     f'• Días de mora (30E/360): <strong>{d}</strong> · Tasa moratoria equivalente: <code>{E(fmt_rate(mora_eq))}</code><br>'
                     f'• <strong>Orden de imputación (Anexo A):</strong> 1. Mora <strong>{fmt(o["moneda"], m)}</strong> → 2. Compensatorio <strong>{fmt(o["moneda"], o["interes"])}</strong> → 3. Capital <strong>{fmt(o["moneda"], o["capital"])}</strong>'
                     '</div>'
                     + form(
                         'pago',
-                        field('fecha', 'Fecha efectiva de pago', day, 'date', 'Debe ser igual o posterior a la fecha de vencimiento.')
+                        field('fecha', 'Fecha efectiva de pago', day, 'date', 'Fecha aplicada arriba. Para cambiarla, use Actualizar liquidación.', extra='readonly')
                         + field('importe', 'Importe recibido (pago íntegro)', D(o['capital'] + o['interes'] + m) / 100, 'number', 'No se admiten pagos parciales; debe coincidir exactamente con el total liquidado.', True, 'step="0.01" min="0"'),
                         'Confirmar pago íntegro',
                         hidden('id', o['id'])
@@ -1383,9 +1545,9 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 details += '</details>'
                 sr.append([
-                    v['id'], E(v['fecha']),
+                    v['id'], display_date(v['fecha']),
                     badge('Cuotas (Francés)', 'info') if v['modalidad'] == 'MESES' else badge('Pago único', 'muted'),
-                    E(v['ciclo']), fmt(v['moneda'], v['capital']), sol(v['gracia']), sol(v['interes']), details
+                    display_date(v['ciclo']), fmt(v['moneda'], v['capital']), sol(v['gracia']), sol(v['interes']), details
                 ])
             b += panel('Historial de compras a crédito', table(['N°', 'Fecha', 'Modalidad', 'Corte', 'Capital', 'Gracia', 'Interés', 'Detalle y fórmulas'], sr))
 
@@ -1396,7 +1558,7 @@ class Handler(BaseHTTPRequestHandler):
             ).fetchall()
             if len(memberships) > 1:
                 b = form('cambiar', select('tienda', 'Cambiar tienda autorizada', [(x['id'], x['nombre']) for x in memberships], t), 'Cambiar', cls='store-bar') + b
-        self.page(title, b, s, msg, cookie=cookie, active=active)
+        self.page(title, b, s, msg, err=err, cookie=cookie, active=active, status=400 if err else 200)
 
 
 def auto_close():
