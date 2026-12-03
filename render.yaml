@@ -9,7 +9,5 @@ services:
     healthCheckPath: /healthz
     autoDeployTrigger: 'off'
     envVars:
-      - key: NEXOFIADO_GROUP_KEY
-        sync: false
       - key: NEXOFIADO_SECURE_COOKIE
         value: '1'
