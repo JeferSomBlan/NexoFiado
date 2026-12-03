@@ -1114,7 +1114,7 @@ class Handler(BaseHTTPRequestHandler):
                     '• <strong>Mora y prelación de pagos:</strong> Mora compuesta sobre deuda vencida; imputación obligatoria <code>1. Mora → 2. Interés compensatorio → 3. Capital</code>.<br>'
                     '• <strong>Reglas de control:</strong> Base sobre precio contado (lista informativo); sin pagos parciales, sin exceso de límite, sin inventarios ni impuestos.'
                     '</div>'
-                    '<p class="muted">Uso académico local (UPC 1ASI0642). Prepagos y reversión financiera no habilitados en esta versión. Para respaldar la base de datos, detenga el servidor y copie <code>nexofiado.db</code> de la carpeta <code>.nexofiado</code>.</p>'
+                    '<p class="muted">Demostración académica UPC. No se admiten prepagos, pagos parciales ni reversión financiera. En la demo web, los cambios pueden restablecerse al reiniciar o suspenderse el servicio. Para trabajar sin internet, conserve el paquete local del grupo y utilice el lanzador del escenario correspondiente.</p>'
                 )
             )
         elif path == 'auditoria' and role in ('ADMIN_GENERAL', 'ADMIN_NEGOCIO'):
