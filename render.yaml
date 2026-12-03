@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: nexofiado-grupo06-demo
+    runtime: python
+    plan: free
+    region: virginia
+    buildCommand: pip install -r requirements.txt
+    startCommand: python start.py
+    healthCheckPath: /healthz
+    autoDeployTrigger: 'off'
+    envVars:
+      - key: NEXOFIADO_GROUP_KEY
+        sync: false
+      - key: NEXOFIADO_SECURE_COOKIE
+        value: '1'
